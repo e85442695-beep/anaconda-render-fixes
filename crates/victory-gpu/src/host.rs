@@ -8732,6 +8732,8 @@ struct Presenter {
     composer: Option<crate::compose::Composer>,
     framegen: Option<crate::framegen::FrameGen>,
     fps_hud: crate::fps_hud::FpsHud,
+    /// The side console (F8).
+    console: crate::side_console::Console,
     input_glyphs: crate::input_glyphs::InputGlyphsHud,
     /// The swap chain lets a frame be shown at once ([`tearing`]): its flags,
     /// kept for `ResizeBuffers`, which may not change them.
@@ -9645,6 +9647,8 @@ impl Host {
                 .draw(self, list, &back, (width, height), format, |r| copy.keep(r));
             p.input_glyphs
                 .draw(self, list, &back, (width, height), format, |r| copy.keep(r));
+            p.console
+                .draw(self, list, &back, (width, height), format, |r| copy.keep(r));
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -9710,6 +9714,7 @@ impl Host {
             p.panel.frame(p.meter.line_due());
             p.meter.frame(p.hwnd);
             p.fps_hud.tick(self, fg_generated);
+            p.console.tick(self, fg_generated);
             p.input_glyphs.tick();
             showing.end();
             #[cfg(feature = "diagnostics")]
@@ -9872,7 +9877,7 @@ impl Host {
                                 if over_state != psrv {
                                     post.push(transition(over, psrv, over_state));
                                 }
-                                if p.fps_hud.active() || p.input_glyphs.active() {
+                                if p.fps_hud.active() || p.input_glyphs.active() || p.console.active() {
                                     post.push(transition(
                                         &gen_back,
                                         D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -9888,6 +9893,14 @@ impl Host {
                                         |r| copy.keep(r),
                                     );
                                     p.input_glyphs.draw(
+                                        self,
+                                        list,
+                                        &gen_back,
+                                        (width, height),
+                                        format,
+                                        |r| copy.keep(r),
+                                    );
+                                    p.console.draw(
                                         self,
                                         list,
                                         &gen_back,
@@ -9932,6 +9945,9 @@ impl Host {
                         copy.keep(r)
                     });
                     p.input_glyphs.draw(self, list, &gen_back, (width, height), format, |r| {
+                        copy.keep(r)
+                    });
+                    p.console.draw(self, list, &gen_back, (width, height), format, |r| {
                         copy.keep(r)
                     });
                     list.ResourceBarrier(&[
@@ -10029,6 +10045,7 @@ impl Host {
                 composer: None,
                 framegen: None,
                 fps_hud: crate::fps_hud::FpsHud::new(),
+                console: crate::side_console::Console::new(),
                 input_glyphs: crate::input_glyphs::InputGlyphsHud::new(),
                 tearing,
                 presents_tearing: tearing,

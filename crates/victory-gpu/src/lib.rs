@@ -40,6 +40,8 @@ pub mod frame;
 #[cfg(windows)]
 mod framegen;
 #[cfg(windows)]
+mod side_console;
+#[cfg(windows)]
 mod fps_hud;
 pub mod input_glyphs;
 #[cfg(all(windows, feature = "diagnostics"))]

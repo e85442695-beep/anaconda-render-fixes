@@ -235,8 +235,10 @@ fn system_ram_gb() -> Option<(f64, f64)> {
     Some((used, total))
 }
 
+/// Seven rows of five dots, the leftmost the highest bit (also the side
+/// console's font; characters it has no picture for are blank).
 #[rustfmt::skip]
-const fn glyph(c: u8) -> [u8; 7] {
+pub(crate) const fn glyph(c: u8) -> [u8; 7] {
     match c {
         b'0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
         b'1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
@@ -284,6 +286,19 @@ const fn glyph(c: u8) -> [u8; 7] {
         b'(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
         b')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
         b'_' => [0, 0, 0, 0, 0, 0, 0b11111],
+        b'!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0, 0b00100],
+        b'?' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0, 0b00100],
+        b'>' => [0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000],
+        b'<' => [0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010],
+        b'=' => [0, 0, 0b11111, 0, 0b11111, 0, 0],
+        b'#' => [0b01010, 0b01010, 0b11111, 0b01010, 0b11111, 0b01010, 0b01010],
+        b'[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
+        b']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
+        b'\'' => [0b00100, 0b00100, 0b01000, 0, 0, 0, 0],
+        b'"' => [0b01010, 0b01010, 0, 0, 0, 0, 0],
+        b'*' => [0, 0b00100, 0b10101, 0b01110, 0b10101, 0b00100, 0],
+        b'|' => [0b00100; 7],
+        b';' => [0, 0b00100, 0b00100, 0, 0b00100, 0b00100, 0b01000],
         b' ' => [0; 7],
         _ => [0; 7],
     }
@@ -308,7 +323,7 @@ fn hud_scale(height: u32) -> u32 {
     }
 }
 
-fn bpp(format: DXGI_FORMAT) -> Option<usize> {
+pub(crate) fn bpp(format: DXGI_FORMAT) -> Option<usize> {
     Some(match format {
         DXGI_FORMAT_R8G8B8A8_UNORM
         | DXGI_FORMAT_B8G8R8A8_UNORM
@@ -333,7 +348,7 @@ fn encode_f16(v: f32) -> [u8; 2] {
     h.to_le_bytes()
 }
 
-fn encode_pixel(format: DXGI_FORMAT, [r, g, b]: [u8; 3], out: &mut [u8]) {
+pub(crate) fn encode_pixel(format: DXGI_FORMAT, [r, g, b]: [u8; 3], out: &mut [u8]) {
     match format {
         DXGI_FORMAT_R8G8B8A8_UNORM => out[..4].copy_from_slice(&[r, g, b, 255]),
         DXGI_FORMAT_B8G8R8A8_UNORM => out[..4].copy_from_slice(&[b, g, r, 255]),

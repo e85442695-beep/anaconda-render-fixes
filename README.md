@@ -122,6 +122,8 @@ Optionally copy [`docs/settings-very-low.xml`](docs/settings-very-low.xml) into:
 | `VICTORY_FSR_SHARPEN` | `0.55` | RCAS contrast-adaptive sharpening strength (`0.0`–`1.0`) |
 | `VICTORY_FRAME_GEN` | `0` (set `1` for `2x`) | AMD FSR 3-style Optical Flow Frame Generation (`0`=off, `1`/`2`=2x, `3`=3x, `4`=4x; HUD-less) |
 | `VICTORY_FPS_HUD` | `right` | On-screen FPS / FG / frametime / VRAM overlay (`right`, `left`, `bottom-right`, `bottom-left`, `0`=off; toggle live with `F4`) |
+| `VICTORY_CONSOLE` | `0` | Side "hacker console": live FPS / frame time, draws, VRAM, texture pool, tiles, texture uploads and the latest warnings (`1`/`right`, `left`; toggle live with `F8` in any build; `VICTORY_CONSOLE_SCALE=2` for bigger text) |
+| `VICTORY_LOG_QUIET` | console: on, file: off | Thins the text console: a line like one shown in the last 30 s, or past 5 lines in 10 s from one place in the code, is held back and counted; errors always show (`0` = every line, `1` = also when redirected to a file; `VICTORY_LOG_REPEAT_SECS`, `VICTORY_LOG_BURST`) |
 | `VICTORY_VSYNC` | `0` | Swap-chain sync interval (`0`=off, `1`=VSync, `2`=half-rate) |
 | `VICTORY_SHADER_OPT` | `63` | Proven DXIL shader optimization passes |
 | `VICTORY_AMBIENT` / `VICTORY_AMBIENT_SPECULAR` | `0.90` / `1` | Software diffuse GI + specular reflections stand-in without hardware RT |

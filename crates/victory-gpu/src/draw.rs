@@ -763,6 +763,47 @@ pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), 
 /// new ones, since the start.
 pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
 
+/// Since the start, in the passes ahead of the title's decoration bake
+/// ([`bake_past_line`]): textures uploaded although the card had no room
+/// for new ones, their bytes, and slots refused all the same.
+pub(crate) static BAKE_PAST_LINE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The bytes uploaded past the room line ahead of bakes in this frame.
+static BAKE_PAST_LINE_SPENT: AtomicU64 = AtomicU64::new(0);
+
+/// How many bytes a frame the passes ahead of the title's decoration bake
+/// may upload for textures picked by index while the card has no room for
+/// new ones (`VICTORY_BAKE_PAST_LINE_MB`, 32; 0: none, as before).
+///
+/// The bake samples its sources by index once, in the draw that follows the
+/// pass, and what it writes stays for the run ([`early_budgets`]). A source
+/// the pass refused for want of room is still a null slot then, which reads
+/// as zeros: the character's skin and decoration textures were baked black.
+/// The 4 GB launcher caps the texture copies at 520 MB
+/// (`VICTORY_TEXTURE_BUDGET_MB`) and the card stands over its budget in the
+/// world, so [`crate::resource::room`] is false from before the world on and
+/// every character baked after that had a black face. A frame's bakes take a
+/// few megabytes of sources (at most 512 texels a side on that launcher); the
+/// bytes past the line are let go again by the idle sweep like any other copy.
+fn bake_past_line_budget() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VICTORY_BAKE_PAST_LINE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(32)
+            << 20
+    })
+}
+
+/// Whether a slot whose texture needs a new host copy while the card has no
+/// room is uploaded all the same: only in the pass ahead of a bake (`bake`),
+/// and while the bytes let past the line this frame (`spent`) are under
+/// `budget` ([`bake_past_line_budget`]).
+fn bake_past_line(bake: bool, spent: u64, budget: u64) -> bool {
+    bake && spent < budget
+}
+
 /// Whether a pass over the textures picked by index on a full card holds
 /// back the slots that need a new host copy (`VICTORY_FULL_CARD_PASS=0`:
 /// no, as before: they stay due, each pass looks at the same ones again
@@ -2569,6 +2610,7 @@ impl State {
         let frame = crate::frame::current();
         if FRAME.swap(frame, Ordering::Relaxed) != frame {
             SPENT.store(0, Ordering::Relaxed);
+            BAKE_PAST_LINE_SPENT.store(0, Ordering::Relaxed);
         }
         // No more of them are made while the card has no room
         // (`resource::room`): by what is alive now, not by what was ever
@@ -2812,6 +2854,9 @@ impl State {
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
             let mut reused_copy = None;
+            // Uploaded although the card has no room: a source of the bake
+            // that follows ([`bake_past_line`]).
+            let mut past_line = false;
             if !room {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
@@ -2860,7 +2905,25 @@ impl State {
                 if allow_tail {
                     tail_admitted_bytes += 64 << 10;
                 }
-                if !has_its_texture && !allow_tail {
+                past_line = !has_its_texture
+                    && !allow_tail
+                    && bake_past_line(
+                        required,
+                        BAKE_PAST_LINE_SPENT.load(Ordering::Relaxed),
+                        bake_past_line_budget(),
+                    );
+                if !has_its_texture && !allow_tail && !past_line {
+                    if required {
+                        let n = BAKE_PAST_LINE[2].fetch_add(1, Ordering::Relaxed) + 1;
+                        if n.is_power_of_two() {
+                            tracing::warn!(
+                                so_far = n,
+                                slot = index,
+                                budget_mb = bake_past_line_budget() >> 20,
+                                "a texture picked by index was refused ahead of a decoration bake for want of room on the card: the bake reads it as zeros (VICTORY_BAKE_PAST_LINE_MB)"
+                            );
+                        }
+                    }
                     // A partial bake upload pass must not suppress uploads
                     // before subsequent bakes in this frame.
                     served = false;
@@ -3027,7 +3090,9 @@ impl State {
                 // (What was found mapped of it a moment ago is not asked
                 // again, unless the host copy may need more.)
                 crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
+                crate::texture::PAST_LINE.set(past_line);
                 readable(list, sampled.kind, view);
+                crate::texture::PAST_LINE.set(false);
                 crate::texture::PICKING.set(None);
             }
             // A failed or deferred staging allocation leaves this slot due.
@@ -3112,6 +3177,19 @@ impl State {
             };
             crate::texture::unstage(resource);
             SPENT.fetch_add(bytes, Ordering::Relaxed);
+            if past_line {
+                BAKE_PAST_LINE_SPENT.fetch_add(bytes, Ordering::Relaxed);
+                let n = BAKE_PAST_LINE[0].fetch_add(1, Ordering::Relaxed) + 1;
+                let all = BAKE_PAST_LINE[1].fetch_add(bytes, Ordering::Relaxed) + bytes;
+                if n.is_power_of_two() {
+                    tracing::info!(
+                        so_far = n,
+                        mb = all >> 20,
+                        slot = index,
+                        "a texture picked by index was uploaded ahead of a decoration bake although the card has no room for new ones (VICTORY_BAKE_PAST_LINE_MB)"
+                    );
+                }
+            }
             since_asked += bytes;
             if room && since_asked >= 32 << 20 {
                 since_asked = 0;
@@ -5069,7 +5147,21 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::staging_budget_per_frame;
+    use super::{bake_past_line, staging_budget_per_frame};
+
+    #[test]
+    fn only_a_bake_takes_textures_past_the_room_line_and_within_its_bytes() {
+        const MIB: u64 = 1 << 20;
+        // A pass that is not ahead of a bake leaves them waiting, as before.
+        assert!(!bake_past_line(false, 0, 32 * MIB));
+        // Ahead of a bake: its sources are uploaded, or it bakes zeros.
+        assert!(bake_past_line(true, 0, 32 * MIB));
+        assert!(bake_past_line(true, 31 * MIB, 32 * MIB));
+        // Up to the frame's bytes past the line.
+        assert!(!bake_past_line(true, 32 * MIB, 32 * MIB));
+        // `VICTORY_BAKE_PAST_LINE_MB=0`: refused, as before.
+        assert!(!bake_past_line(true, 0, 0));
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {

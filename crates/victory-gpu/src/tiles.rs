@@ -122,7 +122,7 @@ pub(crate) fn floor() -> u64 {
 
 /// Optional top-mip drop (`VICTORY_TILES_DROP=1..=3`, `VICTORY_TILES_DROP_MIN=512`)
 /// and maximum-dimension cap (`VICTORY_TEXTURE_MAX_DIM=256`) for tiled 2D textures.
-/// Because tiled resources keep their full mip chain and `show_from()` points views
+/// Because tiled resources keep their full mip chain and `show_resident()` points views
 /// at the first mapped mip, skipping top mips saves 75-95% VRAM and CPU detiling
 /// without any subresource mismatch.
 fn trim_held_levels_for(
@@ -250,7 +250,7 @@ pub(crate) fn min_kept_level(levels: u32, max_dim: u32, pc_fmt: u32) -> u32 {
 
 /// When VRAM is tight (`!room`) and `VICTORY_TILES_TAIL_ALWAYS=1`, returns the
 /// minimal level bitmask to map so a tiled texture with `held != 0` never stays
-/// completely unmapped (`first_shown() == None`, which D3D12 Tier 2 reads as
+/// completely unmapped (`shown_levels() == None`, which D3D12 Tier 2 reads as
 /// `(0, 0, 0, 0)` pitch black).
 ///
 /// If any held level already has tiles, returns `0` (no extra VRAM spent).
@@ -550,9 +550,7 @@ pub(crate) struct Tiled {
     /// The bytes all its tiles would take.
     pub(crate) full: u64,
     given: Mutex<Given>,
-    /// The first level a view of the texture may show: the first one that
-    /// is held or was written by the card and has tiles (`u32::MAX`: none
-    /// yet).
+    /// Levels with both data and tiles, one bit per mip.
     shown: AtomicU32,
     /// The levels held at the last upload (a bit a level).
     held: AtomicU32,
@@ -623,7 +621,7 @@ impl Tiled {
             packed: packed_tiles,
             levels,
             full,
-            shown: AtomicU32::new(u32::MAX),
+            shown: AtomicU32::new(0),
             held: AtomicU32::new(0),
             card: AtomicU32::new(0),
             claimed: AtomicU32::new(0),
@@ -641,7 +639,7 @@ impl Tiled {
     /// card's gate in `draw.rs` on the ground that it takes no memory;
     /// with tiles given here regardless, the line would not bound these
     /// textures.)
-    /// Returns whether the first level a view may show changed, and
+    /// Returns whether the visible mip levels changed, and
     /// whether a level named is still without tiles (no room, or no heap
     /// could be had): the caller has the upload recorded again later, or
     /// the level would stay empty until the title writes the texture.
@@ -672,18 +670,20 @@ impl Tiled {
         // currently has zero mapped held levels (would sample pitch black),
         // map either its packed tail (<= 8 tiles) or its single smallest held
         // standard mip (<= 8 tiles) so no streamed texture renders solid black.
-        let mut may = if room { named } else { card };
-        if !room && tail_always() {
-            may |= tail_fallback_mask_for(
+        let fallback = if tail_always() {
+            tail_fallback_mask_for(
                 &self.standard,
                 self.packed,
                 self.levels,
                 &given.levels,
                 given.packed,
                 held,
-            );
-        }
-        let changed = self.give_locked(&mut given, queue, device, texture, named, may);
+            )
+        } else {
+            0
+        };
+        let may = if room { named } else { card | fallback };
+        let changed = self.give_locked(&mut given, queue, device, texture, named, may, fallback);
         let missing = self.without_locked(&given, named) != 0;
         (changed, missing)
     }
@@ -691,7 +691,7 @@ impl Tiled {
     /// At the submission of a list in which the card itself writes the
     /// levels `levels` of `texture` (after zeros, if they were new:
     /// [`Tiled::claim`]): tiles for those that have none. Returns whether
-    /// the first level a view may show changed.
+    /// the visible mip levels changed.
     /// Only the levels this list writes get tiles here: a held level that
     /// is waiting for room is written by no copy of this list, and tiles
     /// hold what their last owner left.
@@ -720,6 +720,7 @@ impl Tiled {
             texture,
             prev | levels | self.held.load(Ordering::Relaxed),
             levels,
+            0,
         );
         // Only levels that actually received tiles (or already had them) saw
         // the card's write; a level that got no tiles saw its zeros and write
@@ -791,14 +792,12 @@ impl Tiled {
     /// name (a bit a level, level 0 the lowest) and that have none yet;
     /// the levels the card packs together get theirs when any of them is
     /// so named. `named`: the levels that are the title's or the card's
-    /// own, by which the first level a view may show is told; `may`: the
+    /// own, used to determine visible mip levels; `may`: the
     /// ones of them that may get tiles in this call. To be called only
     /// from a submission-time step of a list that writes every level of
     /// `may`, whole: the call is ahead of that list on `queue`, and tiles
     /// hold what their last owner left.
-    /// Returns whether the first level a view may show changed
-    /// ([`Tiled::first_shown`]): the caller has the texture's slots made
-    /// again.
+    /// Returns whether visible levels changed, requiring new texture views.
     #[cfg(test)]
     pub(crate) fn give_on(
         &self,
@@ -809,7 +808,7 @@ impl Tiled {
         may: u32,
     ) -> bool {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        self.give_locked(&mut given, queue, device, texture, named, may)
+        self.give_locked(&mut given, queue, device, texture, named, may, 0)
     }
 
     fn give_locked(
@@ -820,6 +819,7 @@ impl Tiled {
         texture: &ID3D12Resource,
         named: u32,
         may: u32,
+        fallback: u32,
     ) -> bool {
         let has = |level: u32| level < 32 && named & (1 << level) != 0;
         let now = |level: u32| level < 32 && named & may & (1 << level) != 0;
@@ -833,6 +833,17 @@ impl Tiled {
         }
         if self.packed > 0 && !given.packed && (first_packed..self.levels).any(now) {
             wanted.push((first_packed, self.packed, None));
+        }
+        // The global budget can report room while the tile heap itself is
+        // nearly full. Give a new texture one sampleable mip before spending
+        // the remaining tiles on its more detailed levels.
+        if fallback != 0
+            && let Some(index) = wanted.iter().position(|&(subresource, _, level)| {
+                let mask = if level.is_some() { 1 << subresource } else { self.with_level(subresource) };
+                fallback & mask != 0
+            })
+        {
+            wanted[..=index].rotate_right(1);
         }
         for (subresource, tiles, level) in wanted {
             let Some((heap, index, runs)) = take(device, tiles) else {
@@ -891,16 +902,20 @@ impl Tiled {
                 given.packed
             }
         };
-        let shown = (0..self.levels).find(|&level| has(level) && with_tiles(level)).unwrap_or(u32::MAX);
+        let shown = (0..self.levels.min(32))
+            .filter(|&level| has(level) && with_tiles(level))
+            .fold(0, |mask, level| mask | (1 << level));
         self.shown.swap(shown, Ordering::Relaxed) != shown
     }
 
-    /// The first level a view of the texture may show; `None` while no
-    /// level is both held and given (the views are then as the title made
-    /// them, and read zeros).
-    pub(crate) fn first_shown(&self) -> Option<u32> {
+    pub(crate) fn shown_levels(&self) -> Option<u32> {
         let shown = self.shown.load(Ordering::Relaxed);
-        (shown != u32::MAX).then_some(shown)
+        (shown != 0).then_some(shown)
+    }
+
+    #[cfg(test)]
+    fn first_shown(&self) -> Option<u32> {
+        self.shown_levels().map(u32::trailing_zeros)
     }
 
     /// Whether level `level` has tiles.
@@ -950,35 +965,52 @@ impl Drop for Tiled {
     }
 }
 
-/// Keeps a two-dimensional shader view (2D or 2D array) from the levels
-/// before `first` of a texture of `levels` levels: it starts at `first` if
-/// it started before it, shows as many levels fewer (clamped to the
-/// remaining levels). `ResourceMinLODClamp` is measured from mip 0 of the
-/// resource, so moving the start of the view preserves that field.
-pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, levels: u32) {
-    if first >= levels {
+/// Expose a contiguous run of resident levels. Views requesting only missing
+/// levels use one fallback mip, preferring an available coarser level.
+pub(crate) fn show_resident(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, resident: u32) {
+    if resident == 0 {
         return;
     }
-    let clamp = |most: &mut u32, mips: &mut u32| {
-        if first <= *most {
+    let clamp = |most: &mut u32, mips: &mut u32, min_lod: &mut f32| {
+        let end = most.saturating_add(*mips);
+        let from_zero = resident.trailing_ones().min(*mips);
+        if *most == 0 && from_zero != 0 && *min_lod <= (from_zero - 1) as f32 {
+            *mips = from_zero;
             return;
         }
-        let fewer = first - *most;
+        // Use a single D3D12 base-mip selector. A fractional minimum is
+        // rounded toward the coarser level when the view must be rebased.
+        let requested = (*most).max(min_lod.ceil() as u32);
+        let candidates = resident.checked_shr(requested).unwrap_or(0);
+        let first = if candidates != 0 {
+            requested + candidates.trailing_zeros()
+        } else {
+            31 - resident.leading_zeros()
+        };
+        let consecutive = (resident >> first).trailing_ones();
+        let count = end.saturating_sub(first).clamp(1, consecutive);
         *most = first;
-        if *mips != u32::MAX {
-            *mips = mips.saturating_sub(fewer).clamp(1, levels - first);
-        }
+        *mips = count;
+        *min_lod = 0.0;
     };
     match desc.ViewDimension {
         D3D12_SRV_DIMENSION_TEXTURE2D => {
             // SAFETY: `ViewDimension` selects `Texture2D`.
             let view = unsafe { &mut desc.Anonymous.Texture2D };
-            clamp(&mut view.MostDetailedMip, &mut view.MipLevels);
+            clamp(
+                &mut view.MostDetailedMip,
+                &mut view.MipLevels,
+                &mut view.ResourceMinLODClamp,
+            );
         }
         D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
             // SAFETY: `ViewDimension` selects `Texture2DArray`.
             let view = unsafe { &mut desc.Anonymous.Texture2DArray };
-            clamp(&mut view.MostDetailedMip, &mut view.MipLevels);
+            clamp(
+                &mut view.MostDetailedMip,
+                &mut view.MipLevels,
+                &mut view.ResourceMinLODClamp,
+            );
         }
         _ => {}
     }
@@ -1620,8 +1652,11 @@ void look() {
                 },
             };
             let mut shown = as_asked;
-            show_from(&mut shown, tiled.first_shown()?, u32::from(LEVELS));
-            assert_eq!(shown.Anonymous.Texture2D.MostDetailedMip, 1);
+            show_resident(&mut shown, tiled.shown_levels()?);
+            assert_eq!(
+                shown.Anonymous.Texture2D.MostDetailedMip,
+                min_lod.ceil().max(1.0) as u32,
+            );
             let step = rig.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let mut at = views.GetCPUDescriptorHandleForHeapStart();
             rig.device.CreateShaderResourceView(&texture, Some(&raw const shown), at);
@@ -1934,7 +1969,7 @@ void look() {
     }
 
     #[test]
-    fn show_from_preserves_resource_min_lod_for_2d_and_2d_array() {
+    fn show_resident_limits_views_to_a_contiguous_mip_range() {
         let mut srv2d = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -1944,17 +1979,16 @@ void look() {
                     MostDetailedMip: 0,
                     MipLevels: 12,
                     PlaneSlice: 0,
-                    ResourceMinLODClamp: 3.5,
+                    ResourceMinLODClamp: 0.0,
                 },
             },
         };
-        show_from(&mut srv2d, 3, 11);
+        show_resident(&mut srv2d, 0b111_0001_1000);
         // SAFETY: `ViewDimension` is `TEXTURE2D`.
         let v2d = unsafe { srv2d.Anonymous.Texture2D };
         assert_eq!(v2d.MostDetailedMip, 3);
-        // Clamped to remaining levels (11 - 3 = 8), not 12 - 3 = 9.
-        assert_eq!(v2d.MipLevels, 8);
-        assert_eq!(v2d.ResourceMinLODClamp, 3.5);
+        assert_eq!(v2d.MipLevels, 2);
+        assert_eq!(v2d.ResourceMinLODClamp, 0.0);
 
         let mut srv_arr = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -1971,12 +2005,12 @@ void look() {
                 },
             },
         };
-        show_from(&mut srv_arr, 2, 11);
+        show_resident(&mut srv_arr, 0b111_1111_1100);
         // SAFETY: `ViewDimension` is `TEXTURE2DARRAY`.
         let varr = unsafe { srv_arr.Anonymous.Texture2DArray };
         assert_eq!(varr.MostDetailedMip, 2);
         assert_eq!(varr.MipLevels, 4);
-        assert_eq!(varr.ResourceMinLODClamp, 1.5);
+        assert_eq!(varr.ResourceMinLODClamp, 0.0);
     }
 
     #[test]
@@ -2018,7 +2052,7 @@ void look() {
                 packed: false,
                 runs: Vec::new(),
             }),
-            shown: AtomicU32::new(u32::MAX),
+            shown: AtomicU32::new(0),
             held: AtomicU32::new(0),
             card: AtomicU32::new(0),
             claimed: AtomicU32::new(0),

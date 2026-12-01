@@ -233,6 +233,13 @@ RWStructuredBuffer<float4> cells : register(u1);
 RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
+float in_scattering_scale(float3 light, float cap) {
+    float has = dot(light, LUMA);
+    // An unlit screen-space estimate cannot bound the local lights the
+    // title already accumulated in this volume.
+    return cap > 0.0 && has > cap ? cap / has : 1.0;
+}
+
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 view_position(int2 p, float2 size, float d) {
     float z = min(near / max(d, 1e-7), 1000.0);
@@ -347,8 +354,8 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     float far = float(at.z) / float(d);
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
-    float has = dot(c, LUMA);
-    if (has > cap) scattered[at] = c * (cap / has);
+    float scale = in_scattering_scale(c, cap);
+    if (scale < 1.0) scattered[at] = c * scale;
 }
 #endif
 
@@ -829,5 +836,59 @@ mod tests {
                 make_mode(host, fast, once).expect("ambient passes");
             }
         }
+    }
+
+    #[test]
+    fn an_unlit_estimate_keeps_local_in_scattering() {
+        let Some(host) = host() else { return };
+        let source = format!("{SOURCE}\n{}", r#"
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void check_air() {
+    float3 light = float3(1.0, 1.0, 1.0);
+    cells[0] = float4(in_scattering_scale(light, 0.0),
+                      in_scattering_scale(light, 0.5),
+                      in_scattering_scale(light, 2.0), 0.0);
+}
+"#);
+        let code = crate::host::compile(&source, s!("check_air"), s!("cs_5_1")).unwrap();
+        let cell = host.uav_buffer(16).unwrap();
+        let back = host.read_back_buffer(16).unwrap();
+        let list = host.new_list().unwrap();
+        // SAFETY: live resources and an open command list. The buffer
+        // promotes to UAV before the dispatch and is read after execution.
+        let scales = unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).unwrap();
+            let pipeline: ID3D12PipelineState = host.device.CreateComputePipelineState(
+                &D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                },
+            ).unwrap();
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pipeline);
+            list.list.SetComputeRootUnorderedAccessView(3, cell.GetGPUVirtualAddress());
+            list.list.Dispatch(1, 1, 1);
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &cell,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.list.CopyBufferRegion(&back, 0, &cell, 0, 16);
+            list.close();
+            host.execute_sync_internal(&list);
+            let mut data = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut data)).unwrap();
+            let scales = data.cast::<[f32; 4]>().read();
+            back.Unmap(0, None);
+            scales
+        };
+        assert_eq!(scales[0], 1.0);
+        assert!((scales[1] - 0.5).abs() < 1e-6);
+        assert_eq!(scales[2], 1.0);
     }
 }

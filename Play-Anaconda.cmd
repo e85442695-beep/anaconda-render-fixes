@@ -2,6 +2,7 @@
 setlocal EnableExtensions DisableDelayedExpansion
 
 if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=%~dp0..\GTA6.Xbox.v1.0.2.1"
+if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" if "%VICTORY_GAME_DIR%"=="%~dp0..\GTA6.Xbox.v1.0.2.1" if exist "%~dp0..\Ref-Package\game_scarlett_master.exe" set "VICTORY_GAME_DIR=%~dp0..\Ref-Package"
 if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
   echo Set VICTORY_GAME_DIR to your own dump folder containing game_scarlett_master.exe. 1>&2
   echo Example: set "VICTORY_GAME_DIR=D:\Games\MyDump" ^&^& Play-Anaconda.cmd 1>&2
@@ -17,6 +18,11 @@ if not exist "%runner%" (
 
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\Anaconda\cache"
 if not defined VICTORY_DATA_DIR set "VICTORY_DATA_DIR=%LOCALAPPDATA%\Anaconda\data-s"
+set "settings_dir=%VICTORY_DATA_DIR%\7952987A\storage\settings"
+if exist "%~dp0docs\settings-very-low.xml" if not exist "%settings_dir%\settings.xml" (
+  if not exist "%settings_dir%\." mkdir "%settings_dir%"
+  if exist "%settings_dir%\." copy /-Y "%~dp0docs\settings-very-low.xml" "%settings_dir%\settings.xml" <nul >nul
+)
 
 rem 1. Strict <= 4 GB VRAM & 16 GB RAM budget (512px sharp color textures, 256px BC4/BC5 aux maps, 4 MiB pool blocks, 512 KiB windows)
 if not defined VICTORY_DISPLAY_MODE set "VICTORY_DISPLAY_MODE=1280x720"
@@ -93,12 +99,11 @@ if not defined VICTORY_MAP_THREADS set "VICTORY_MAP_THREADS=1"
 if not defined VICTORY_CARD_AWAKE set "VICTORY_CARD_AWAKE=1"
 if not defined VICTORY_SHOW_AFTER set "VICTORY_SHOW_AFTER=1"
 
-rem 5. Built-in Series S Temporal TAAU + 2x Optical Flow FrameGen with Ryzen async CPU frame pacing + PC Specs HUD (F4)
+rem 5. Series S Temporal TAAU and real-FPS measurement. Set VICTORY_FRAME_GEN=2 to re-enable interpolation.
 if not defined VICTORY_FSR_TAAU set "VICTORY_FSR_TAAU=1"
 if not defined VICTORY_FSR_SCALE set "VICTORY_FSR_SCALE=1.50"
 if not defined VICTORY_FSR_SHARPEN set "VICTORY_FSR_SHARPEN=0.25"
-if not defined VICTORY_FRAME_GEN set "VICTORY_FRAME_GEN=2"
-if not defined VICTORY_FRAME_GEN_PACE set "VICTORY_FRAME_GEN_PACE=1"
+if not defined VICTORY_FRAME_GEN set "VICTORY_FRAME_GEN=0"
 if not defined VICTORY_FPS_HUD set "VICTORY_FPS_HUD=mini"
 if not defined VICTORY_INPUT_GLYPHS set "VICTORY_INPUT_GLYPHS=off"
 

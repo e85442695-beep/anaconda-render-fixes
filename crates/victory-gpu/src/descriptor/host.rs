@@ -256,12 +256,12 @@ pub(crate) fn first_viewed(start: u64) -> Option<u32> {
 }
 
 /// Levels on demand (`crate::tiles`): where the placed textures start
-/// whose first level with memory changed since a texture pass last took
+/// whose resident mip levels changed since a texture pass last took
 /// them ([`HostHeap::texture_views_remade`]).
 static RESHOWN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
-/// The first level with memory of the placed texture at `start` changed:
-/// its slots are made again at the next texture pass.
+/// Refresh views of the placed texture at `start` at the next texture pass
+/// because its resident mip levels changed.
 pub(crate) fn levels_changed(start: u64) {
     RESHOWN.lock().unwrap_or_else(|e| e.into_inner()).push(start);
 }
@@ -1881,11 +1881,11 @@ impl HostHeap {
 
     /// Up to `max` title slots whose texture view is due at `frame`, each
     /// with its write number, in the order to serve them
-    /// ([`TextureQueue::due`]), and the queue's counts
-    /// ([`TextureQueue::census`]).
-    pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
+    /// ([`TextureQueue::due`]), the queue's counts
+    /// ([`TextureQueue::census`]), and its revision at selection.
+    pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5], u64) {
         let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        (if max == 0 { Vec::new() } else { textures.due(frame, max) }, textures.census(frame))
+        (if max == 0 { Vec::new() } else { textures.due(frame, max) }, textures.census(frame), textures.writes)
     }
 
     /// A number that changes when a slot is written or made due anew, and
@@ -2140,9 +2140,9 @@ impl HostHeap {
     }
 
     /// Levels on demand (`crate::tiles`): makes again the host slots of the
-    /// placed textures whose first level with memory changed since the
+    /// placed textures whose resident mip levels changed since the
     /// last call ([`levels_changed`]), each from the view it was made
-    /// from, so that it shows the texture from that level ([`make`]). Only
+    /// from, so that it shows resident mip levels ([`make`]). Only
     /// slots that are made; a slot draws read through a table is made by
     /// its draw. Returns how many it made.
     /// shortcut: the starts are kept in one place for all heaps; the heap
@@ -4339,14 +4339,8 @@ fn make_twinned(
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
-                // Levels on demand (`crate::tiles`): a texture made level by
-                // level is shown from the first level that is the title's
-                // and has memory, if the title's view starts before it (a
-                // level without memory reads zeros: a black texture). The
-                // title's own view mostly starts there already.
-                if let Some(first) = crate::resource::first_shown(resource)
-                    && first > 0
-                {
+                // Keep unmapped or unwritten mips out of the sampled range.
+                if let Some(resident) = crate::resource::shown_levels(resource) {
                     // SAFETY: a live resource.
                     let own = unsafe { texture.GetDesc() };
                     // The texture's own view (the title gave none): all of it.
@@ -4363,7 +4357,7 @@ fn make_twinned(
                             },
                         },
                     };
-                    crate::tiles::show_from(desc.get_or_insert(whole), first, u32::from(own.MipLevels));
+                    crate::tiles::show_resident(desc.get_or_insert(whole), resident);
                 }
                 if copy.base > 0
                     && let Some(desc) = &mut desc

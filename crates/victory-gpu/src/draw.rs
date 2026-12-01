@@ -2371,7 +2371,7 @@ impl State {
                             let (writes, noted) = host.texture_news();
                             noted || BAKE_SERVED.load(Ordering::Relaxed) != writes + 1
                         });
-                let mut served = false;
+                let mut served_revision = None;
                 if run_pass {
                     let n = EARLY_TEXTURE_PASSES[1].fetch_add(1, Ordering::Relaxed) + 1;
                     if n.is_power_of_two() {
@@ -2388,7 +2388,7 @@ impl State {
                     BAKE_SERVED.store(0, Ordering::Relaxed);
                     let bake_cap = if crate::residency::limited_host_ram() { 128 << 20 } else { 2 << 30 };
                     PASS_BUDGET.set(Some((left, bake_cap, true)));
-                    served = self.heap_textures(bake_list, heap, host, Some(&mut sync));
+                    served_revision = self.heap_textures(bake_list, heap, host, Some(&mut sync));
                     PASS_BUDGET.set(None);
                 }
                 crate::texture::BAKING.set(false);
@@ -2405,8 +2405,8 @@ impl State {
                 host.texture_views_remade();
                 host.texture_slots_flip();
                 drop(sync.keep);
-                if run_pass && served && exact {
-                    BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
+                if exact && let Some(revision) = served_revision {
+                    BAKE_SERVED.store(revision + 1, Ordering::Relaxed);
                 }
                 BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
                 return;
@@ -2541,10 +2541,10 @@ impl State {
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
         mut sync: Option<&mut BakeSync>,
-    ) -> bool {
+    ) -> Option<u64> {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
-            return true;
+            return None;
         }
         let memory = crate::host::host().and_then(|h| h.video_memory());
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
@@ -2588,9 +2588,11 @@ impl State {
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
-        // Room again: the slots held back while the card was full are due
-        // now (`full_card_pass`).
-        if room {
+        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        // Before a one-shot bake, reconsider held slots once this frame.
+        // The VRAM gate below still applies to each upload.
+        static BAKE_RETRY_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        if room || (required && BAKE_RETRY_FRAME.swap(frame, Ordering::Relaxed) != frame) {
             host.texture_slots_room(frame);
         }
         // Slots whose texture's memory the runtime mapped, unmapped or
@@ -2612,15 +2614,14 @@ impl State {
         if room {
             host.texture_slots_waiting(frame);
         }
-        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
-        let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
+        let (mut due, census, revision) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
             let known: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
             static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
             let again = AHEAD.swap(frame, Ordering::Relaxed) == frame;
-            let (ahead, _) = host.texture_slots_due(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
+            let (ahead, _, _) = host.texture_slots_due(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
             due.extend(ahead.into_iter().filter(|(index, _)| !known.contains(index)));
         }
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
@@ -2810,9 +2811,33 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
+            let mut reused_copy = None;
             if !room {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
+                // Bindless materials can name a texture through several
+                // descriptors. Creating another view of a sufficiently
+                // large resident copy needs no new texture allocation.
+                if !has_its_texture && reupload_when_full() {
+                    reused_copy = match heap.handle(index).and_then(crate::descriptor::view) {
+                        Some(View::Placed(false, desc, view)) => {
+                            let address = u64::from(view[10]) | u64::from(view[11]) << 32;
+                            crate::resource::placed_copy_for_level(
+                                address,
+                                &desc,
+                                crate::resource::first_mip(&view),
+                            )
+                        }
+                        _ => None,
+                    };
+                }
+                let already_backed = reused_copy.is_some();
+                let has_its_texture = has_its_texture || already_backed;
+                if let Some(sync) = sync.as_deref_mut()
+                    && let Some(copy) = reused_copy.take()
+                {
+                    sync.keep.push(copy);
+                }
                 // With `VICTORY_TILES_TAIL_ALWAYS=1`, still allow placed 2D
                 // textures through under a tight emergency cushion (+96 MiB,
                 // DXGI < 94%), OR — even when DXGI is tight — allow a strictly
@@ -2836,6 +2861,9 @@ impl State {
                     tail_admitted_bytes += 64 << 10;
                 }
                 if !has_its_texture && !allow_tail {
+                    // A partial bake upload pass must not suppress uploads
+                    // before subsequent bakes in this frame.
+                    served = false;
                     refused += 1;
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
@@ -2856,6 +2884,8 @@ impl State {
                         tracing::info!(
                             so_far = n,
                             slot = index,
+                            already_backed,
+                            bake = required,
                             "a texture already on the card is brought up to date although the card has no room for new ones"
                         );
                     }
@@ -2900,6 +2930,9 @@ impl State {
                 }
             };
             let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
+            // Keep the copy alive until this list or the deferred descriptor
+            // publication has taken its own reference.
+            let _reused_copy = reused_copy;
             if crate::residency::upload_refused() {
                 served = false;
                 break;
@@ -3044,7 +3077,7 @@ impl State {
                 let text: String = format!("{view:?}").chars().take(300).collect();
                 tracing::error!(why, slot = index, "the host device went while textures picked by index were made ready; last: {text}");
                 crate::host::log_removal_context();
-                return false;
+                return None;
             }
             let (bytes, whole) = crate::texture::staged(resource, there.is_none()).unwrap_or((0, true));
             // Not all of it there: looked at again next frame, and from
@@ -3096,9 +3129,10 @@ impl State {
             }
         }
         if sync.is_none() && baking && served {
-            BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
+            BAKE_SERVED.store(revision + 1, Ordering::Relaxed);
         }
-        served
+        // Work enqueued during the pass belongs to a newer revision.
+        served.then_some(revision)
     }
 
     /// For the frame listing, after a dropped dispatch's line: its group

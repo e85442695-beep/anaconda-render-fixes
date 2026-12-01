@@ -1382,9 +1382,9 @@ impl Staging {
                     return false;
                 }
                 last.hash = Some(hash);
-                if read.iter().all(|&b| b == 0) {
-                    return false;
-                }
+                // A pooled staging slice still holds its former owner's
+                // bytes. Even an all-zero read must write the subresources
+                // the recorded GPU copy will read.
                 self.detile(read);
                 true
             });
@@ -1458,6 +1458,9 @@ impl Staging {
         } else {
             UNLOCKED[1].fetch_add(1, Relaxed);
             last.asked = 0;
+            if last.hash.is_none() {
+                self.clear_unfilled();
+            }
             0
         }
     }
@@ -1487,6 +1490,8 @@ impl Staging {
             if got != 0 {
                 last.hash = Some(digest(read));
                 self.detile(read);
+            } else {
+                self.clear_unfilled();
             }
             got
         });
@@ -1500,6 +1505,14 @@ impl Staging {
             crate::descriptor::host::read_all(start);
         }
         size
+    }
+
+    /// The recorded copy still runs when the first read could not get data.
+    /// Initialize its source without recording a successful read.
+    fn clear_unfilled(&self) {
+        // SAFETY: the staging allocation is mapped and holds `bytes` bytes.
+        // The caller holds `last`, which serializes writes to this slice.
+        unsafe { self.data.write_bytes(0, self.bytes as usize) };
     }
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
@@ -1550,7 +1563,7 @@ impl Staging {
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
-                return;
+                linear.fill(0);
             }
         }
     }
@@ -1982,6 +1995,37 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 #[cfg(test)]
 mod title_memory_tests {
     use super::with_title;
+
+    #[test]
+    fn an_empty_partial_upload_overwrites_recycled_staging() {
+        use windows_sys::Win32::System::Memory::*;
+        let desc = [3, 0, 0, 0, 256, 0, 128, 65537, 28, 1, 0, 256, 3_145_728, 0];
+        let size = crate::resource::placed_bytes(&desc).expect("console texture size") as usize;
+        assert!(size > 4096);
+        // SAFETY: the first page of this private allocation is committed
+        // below. The upload must handle the rest through its sparse read.
+        unsafe {
+            let memory = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!memory.is_null());
+            assert_eq!(VirtualAlloc(memory.cast(), 4096, MEM_COMMIT, PAGE_READWRITE), memory.cast());
+            let resource = crate::resource::texture_at(memory as u64, &desc).expect("title texture");
+            let copy = crate::resource::host_copy(resource).expect("host texture");
+            let stage = super::staging(resource, &copy, 0).expect("texture staging");
+            stage.data.write_bytes(0x7b, stage.bytes as usize);
+
+            stage.exact.store(true, std::sync::atomic::Ordering::Relaxed);
+            stage.refresh();
+            let first_row = || std::slice::from_raw_parts(stage.data.add(stage.footprints[0].Offset as usize), 256 * 4);
+            assert!(first_row().iter().all(|&b| b == 0));
+
+            memory.write_bytes(0x5a, 4096);
+            stage.exact.store(true, std::sync::atomic::Ordering::Relaxed);
+            stage.refresh();
+            assert!(first_row().iter().any(|&b| b == 0x5a));
+            super::unstage(resource);
+            assert_ne!(VirtualFree(memory.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
 
     /// Title memory whose tail is reserved and not committed reads through
     /// the copy as its bytes and then zeros, without a fault; so does

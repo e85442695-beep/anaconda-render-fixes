@@ -2770,12 +2770,10 @@ pub(crate) fn host_tiled(this: This) -> Option<OnDemand> {
     hosted(this, false).map(|(host, _)| host).filter(|host| host.tiled.is_some()).map(OnDemand)
 }
 
-/// The first level a view of title texture `this` may show, if its host
-/// copy is made level by level and some level is held and has memory
-/// (`crate::tiles::Tiled::first_shown`).
+/// Resident mip mask for a streamed texture, if any level has data and tiles.
 #[cfg(windows)]
-pub(crate) fn first_shown(this: This) -> Option<u32> {
-    host_tiled(this)?.tiled()?.first_shown()
+pub(crate) fn shown_levels(this: This) -> Option<u32> {
+    host_tiled(this)?.tiled()?.shown_levels()
 }
 
 /// A host copy made without memory of its own (`crate::tiles`), as a
@@ -3214,17 +3212,41 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
     footprint(&d).map(|f| f.size)
 }
 
-/// The resource [`texture_at`] made for a texture placed at `address` with
-/// the description `desc`, if it has made one: never made here (for the
-/// frame listing, which must not count as a use).
-#[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
+#[cfg(windows)]
+fn placed_texture_key(desc: &[u32; 14]) -> [u32; 14] {
+    // The title leaves stack bytes in words 1 and 13. They are not part
+    // of the texture description.
+    static KEEP_FILLER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let mut key = *desc;
-    key[1] = 0;
-    key[13] = 0;
+    if !*KEEP_FILLER.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
+        key[1] = 0;
+        key[13] = 0;
+    }
+    key
+}
+
+/// Looks up a placed texture without creating it or marking it as used.
+#[cfg(windows)]
+pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
+    let key = placed_texture_key(desc);
     let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    let found = map.get(&(address, key)).or_else(|| map.get(&(address, *desc)))?;
-    Some(*found as This)
+    map.get(&(address, key)).map(|&resource| resource as This)
+}
+
+/// Keeps an existing GPU copy if making this view requires no larger texture.
+#[cfg(windows)]
+pub(crate) fn placed_copy_for_level(
+    address: u64,
+    desc: &[u32; 14],
+    first: u32,
+) -> Option<std::sync::Arc<HostTexture>> {
+    let this = texture_at_made(address, desc)?;
+    let copy = made_copy(this)?;
+    let base = base_level(&resource(this).desc, first);
+    let sampleable = copy.tiled.as_ref().is_none_or(|tiled| {
+        tiled.shown_levels().is_some_and(|levels| levels.checked_shr(base).unwrap_or(0) != 0)
+    });
+    (copy.base <= base && sampleable).then_some(copy)
 }
 
 /// From which level on the title texture's host copy was filled, and from
@@ -3244,14 +3266,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // them each got a resource and a host copy of their own, on a card
     // that fills at world entry. They are not part of what a texture is.
     // `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
-    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     #[cfg(feature = "diagnostics")]
     let raw = *desc;
-    let mut key = *desc;
-    if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
-        key[1] = 0;
-        key[13] = 0;
-    }
+    let key = placed_texture_key(desc);
     let desc = &key;
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for

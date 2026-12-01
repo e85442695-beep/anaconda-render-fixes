@@ -748,39 +748,41 @@ pub(crate) fn upscale_builtin_now(list: *const Object, input: &UpscaleInput) -> 
 
     // Optional motion vectors (t2)
     let mut motion_info: Option<(&ID3D12Resource, DXGI_FORMAT, [u32; 2])> = None;
-    if taau_on && !input.motion.is_null() {
-        if let Some(mtex) = crate::resource::host_resource(input.motion) {
-            // SAFETY: live D3D12 resource.
-            let mdesc = unsafe { mtex.GetDesc() };
-            let mfmt = view_format(mdesc.Format);
-            if mdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && srv_compatible(mfmt) {
-                let mwanted = if input.motion_state & SRV_CS != 0 {
-                    input.motion_state
-                } else {
-                    SRV_CS
-                };
-                crate::list::ensure_state(host_list, input.motion, mwanted);
-                motion_info = Some((mtex, mfmt, [(mdesc.Width as u32).max(1), mdesc.Height.max(1)]));
-            }
+    if taau_on
+        && !input.motion.is_null()
+        && let Some(mtex) = crate::resource::host_resource(input.motion)
+    {
+        // SAFETY: live D3D12 resource.
+        let mdesc = unsafe { mtex.GetDesc() };
+        let mfmt = view_format(mdesc.Format);
+        if mdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && srv_compatible(mfmt) {
+            let mwanted = if input.motion_state & SRV_CS != 0 {
+                input.motion_state
+            } else {
+                SRV_CS
+            };
+            crate::list::ensure_state(host_list, input.motion, mwanted);
+            motion_info = Some((mtex, mfmt, [(mdesc.Width as u32).max(1), mdesc.Height.max(1)]));
         }
     }
 
     // Optional reactive mask (t3)
     let mut reactive_info: Option<(&ID3D12Resource, DXGI_FORMAT)> = None;
-    if taau_on && !input.reactive.is_null() {
-        if let Some(rtex) = crate::resource::host_resource(input.reactive) {
-            // SAFETY: live D3D12 resource.
-            let rdesc = unsafe { rtex.GetDesc() };
-            let rfmt = view_format(rdesc.Format);
-            if rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && srv_compatible(rfmt) {
-                let rwanted = if input.reactive_state & SRV_CS != 0 {
-                    input.reactive_state
-                } else {
-                    SRV_CS
-                };
-                crate::list::ensure_state(host_list, input.reactive, rwanted);
-                reactive_info = Some((rtex, rfmt));
-            }
+    if taau_on
+        && !input.reactive.is_null()
+        && let Some(rtex) = crate::resource::host_resource(input.reactive)
+    {
+        // SAFETY: live D3D12 resource.
+        let rdesc = unsafe { rtex.GetDesc() };
+        let rfmt = view_format(rdesc.Format);
+        if rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && srv_compatible(rfmt) {
+            let rwanted = if input.reactive_state & SRV_CS != 0 {
+                input.reactive_state
+            } else {
+                SRV_CS
+            };
+            crate::list::ensure_state(host_list, input.reactive, rwanted);
+            reactive_info = Some((rtex, rfmt));
         }
     }
 

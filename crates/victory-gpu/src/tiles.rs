@@ -811,6 +811,7 @@ impl Tiled {
         self.give_locked(&mut given, queue, device, texture, named, may, 0)
     }
 
+    #[expect(clippy::too_many_arguments, reason = "locked tile-mapping inputs and fallback level")]
     fn give_locked(
         &self,
         given: &mut Given,

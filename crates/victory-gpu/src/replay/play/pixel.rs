@@ -488,6 +488,7 @@ impl Player {
 
     /// The commands that copy the texels of `spots` to [`PROBE`] from `first`
     /// on; `copied`: a copy to them went before.
+    #[expect(clippy::too_many_arguments, reason = "explicit replay probe state and command outputs")]
     fn take(
         &self,
         spots: &[Spot],

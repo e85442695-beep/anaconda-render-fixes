@@ -2021,7 +2021,7 @@ mod title_memory_tests {
             memory.write_bytes(0x5a, 4096);
             stage.exact.store(true, std::sync::atomic::Ordering::Relaxed);
             stage.refresh();
-            assert!(first_row().iter().any(|&b| b == 0x5a));
+            assert!(first_row().contains(&0x5a));
             super::unstage(resource);
             assert_ne!(VirtualFree(memory.cast(), 0, MEM_RELEASE), 0);
         }
@@ -2239,7 +2239,7 @@ mod allocation_costs {
                 seen.push(digest(&bytes));
             }
         }
-        let text: Vec<u8> = (0..400u32).map(|i| (i * 37 >> 2) as u8).collect();
+        let text: Vec<u8> = (0..400u32).map(|i| ((i * 37) >> 2) as u8).collect();
         for at in 0..399 {
             let mut bytes = text.clone();
             bytes.swap(at, at + 1);

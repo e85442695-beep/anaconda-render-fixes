@@ -222,8 +222,10 @@ fn cached_cpu_label() -> &'static str {
 
 /// System physical RAM (used_gb, total_gb) via `GlobalMemoryStatusEx`.
 fn system_ram_gb() -> Option<(f64, f64)> {
-    let mut m = MEMORYSTATUSEX::default();
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    let mut m = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
     // SAFETY: a sized Win32 structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
     if !ok || m.ullTotalPhys == 0 {
@@ -399,14 +401,15 @@ fn paint_hud(
                     let row = ty / CELL_H;
                     let gx = tx % CELL_W;
                     let gy = ty % CELL_H;
-                    if col < hud_cols() && (row as usize) < hud_lines() && gx < GLYPH_W && gy < GLYPH_H {
-                        if let Some(&ch) = lines[row as usize].as_bytes().get(col as usize) {
-                            let bits = glyph(ch.to_ascii_uppercase())[gy as usize];
-                            if ((bits >> (GLYPH_W - 1 - gx)) & 1) != 0 {
-                                lit = Some(row);
-                            }
+                    if col < hud_cols() && (row as usize) < hud_lines() && gx < GLYPH_W && gy < GLYPH_H
+                        && let Some(&ch) = lines[row as usize].as_bytes().get(col as usize)
+                    {
+                        let bits = glyph(ch.to_ascii_uppercase())[gy as usize];
+                        if ((bits >> (GLYPH_W - 1 - gx)) & 1) != 0 {
+                            lit = Some(row);
                         }
                     }
+
                 }
                 match lit {
                     Some(0) => &line0_col[..bytes],
@@ -544,14 +547,15 @@ impl FpsHud {
             self.since = Instant::now();
             return;
         }
-        if self.gpu_label.is_none() {
-            if let Some((raw, vram_bytes)) = host.adapter_info() {
-                self.gpu_label = Some(format_gpu_label(&raw, vram_bytes));
-                self.gpu_total_gb = vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                self.lines[3] = self.gpu_label.clone().unwrap_or_default();
-                self.dirty = true;
-            }
+        if self.gpu_label.is_none()
+            && let Some((raw, vram_bytes)) = host.adapter_info()
+        {
+            self.gpu_label = Some(format_gpu_label(&raw, vram_bytes));
+            self.gpu_total_gb = vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            self.lines[3] = self.gpu_label.clone().unwrap_or_default();
+            self.dirty = true;
         }
+
         self.real_frames += 1;
         self.gen_frames += generated;
         let elapsed = self.since.elapsed();

@@ -30,6 +30,10 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[cfg_attr(
+    feature = "diagnostics",
+    expect(clippy::large_enum_variant, reason = "one CLI command per process; keep clap arguments inline")
+)]
 enum Command {
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {

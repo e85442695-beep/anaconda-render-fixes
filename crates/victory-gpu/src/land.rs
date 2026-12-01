@@ -571,6 +571,7 @@ pub(crate) unsafe fn piece(
 ///
 /// # Safety
 /// [`piece`]'s.
+#[expect(clippy::too_many_arguments, reason = "piece inputs plus the testable view-lookup switch")]
 unsafe fn piece_at(
     title: usize,
     now: *const u8,

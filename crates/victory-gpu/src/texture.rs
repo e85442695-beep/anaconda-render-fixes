@@ -664,6 +664,10 @@ thread_local! {
     /// The thread records the upload of a texture picked by index, of which
     /// that many bytes were found mapped just now (`u64::MAX`: not asked).
     pub(crate) static PICKING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// The thread records the upload of a bake's source that the card has
+    /// no room for (`draw.rs` `bake_past_line`): levels on demand give its
+    /// held levels tiles as if it had.
+    pub(crate) static PAST_LINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether a staging buffer made for one upload of a texture picked by index
@@ -862,6 +866,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // given here is written whole by it (the rest are copies into no
     // memory, which the card drops).
     let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
+    let past_line = PAST_LINE.get();
     let Some(on_demand) = on_demand else {
         // Once per submission however many of its lists sample the texture.
         list.defer_texture(staging);
@@ -871,7 +876,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     };
     list.defer_texture(staging.clone());
     list.defer_host(move || {
-        let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64);
+        let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64, past_line);
         staging.waiting.store(if waiting { crate::host::moment().max(1) } else { 0 }, Relaxed);
         // A texture picked by index has no staging buffer after this
         // upload: its slots are made due again by the texture pass.
